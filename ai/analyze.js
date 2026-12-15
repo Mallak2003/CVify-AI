@@ -106,8 +106,13 @@ router.post('/analyze', express.json({ limit: '64kb' }), async (req, res) => {
     if (!result.verdict && !result.topActions.length) return res.status(502).json({ error: 'empty_response' });
     return res.json({ result });
   } catch (e) {
-    console.error('Gemini request failed:', e && (e.status || e.message));
-    return res.status(502).json({ error: 'ai_request_failed' });
+    // Diagnostics: HTTP status + Google's reason (e.g. 429_RESOURCE_EXHAUSTED, 400_INVALID_ARGUMENT).
+    let reason = '';
+    try { reason = String((JSON.parse(e.message).error || {}).status || ''); } catch (_) { /* not JSON */ }
+    const status = e && typeof e.status === 'number' ? e.status : 0;
+    console.error('Gemini request failed:', status, reason || (e && e.message));
+    const tag = e && e.message === 'timeout' ? 'timeout' : [status || 'network', reason].filter(Boolean).join('_');
+    return res.status(502).json({ error: 'ai_request_failed_' + tag });
   } finally {
     clearTimeout(timer);
   }
