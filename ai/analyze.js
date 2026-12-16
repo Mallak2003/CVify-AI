@@ -4,7 +4,7 @@
 // If you already have an Express app on Render, copy this file and add:
 //   app.use('/api', require('./ai/analyze'));
 const express = require('express');
-const { GoogleGenAI, Type } = require('@google/genai');
+const { GoogleGenAI, Type, ThinkingLevel } = require('@google/genai');
 
 const router = express.Router();
 
@@ -58,7 +58,14 @@ async function discoverModels() {
   return found.sort((a, b) => b.v - a.v).map(f => f.name);
 }
 
-const withTimeout = async (p, ms = 60000) => {
+// Keep the "thinking" short so the answer arrives in seconds, not minutes.
+const thinkingFor = (model) => {
+  if (/gemini-3/.test(model)) return { thinkingLevel: (ThinkingLevel && ThinkingLevel.LOW) || 'LOW' };
+  if (/gemini-2\.5/.test(model)) return { thinkingBudget: 512 };
+  return null;
+};
+
+const withTimeout = async (p, ms = 85000) => {
   let t;
   try { return await Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error('timeout')), ms); })]); }
   finally { clearTimeout(t); }
@@ -80,6 +87,21 @@ setInterval(() => {
 
 // Quick check for the owner: open /api/ai-status in the browser (no secrets are returned).
 router.get('/ai-status', async (req, res) => {
+  if (req.query.ping === '1' && process.env.GEMINI_API_KEY) {
+    // Owner diagnostic: tiny request to measure speed and confirm key + model work.
+    if (overLimit(req.ip)) return res.status(429).json({ error: 'daily_limit' });
+    const model = activeModel || MODEL_ENV || FALLBACK_MODELS[0];
+    const t0 = Date.now();
+    try {
+      const th = thinkingFor(model);
+      const r = await withTimeout(getClient().models.generateContent({ model, contents: 'Reply with the single word: ok', config: { maxOutputTokens: 50, ...(th ? { thinkingConfig: th } : {}) } }), 30000);
+      return res.json({ ok: true, model, ms: Date.now() - t0, reply: String(r.text || '').slice(0, 20) });
+    } catch (e) {
+      let reason = '';
+      try { reason = String((JSON.parse(e.message).error || {}).status || ''); } catch (_) { /* not JSON */ }
+      return res.json({ ok: false, model, ms: Date.now() - t0, status: (e && e.status) || 0, reason: reason || String((e && e.message) || '').slice(0, 80) });
+    }
+  }
   const out = { configured: !!process.env.GEMINI_API_KEY, model: activeModel || MODEL_ENV || FALLBACK_MODELS[0] };
   if (out.configured && req.query.check === '1') {
     try { out.available = await discoverModels(); } catch (e) { out.available_error = String((e && e.status) || 'failed'); }
@@ -111,22 +133,30 @@ router.post('/analyze', express.json({ limit: '64kb' }), async (req, res) => {
 
   const user = `<job_description>\n${jd}\n</job_description>\n\n<cv>\n${cv}\n</cv>\n\nA rule-based keyword matcher scored this CV ${score}% against the job.\n\nFill the schema as follows:\n- verdict: 2 sentences on real fit and the biggest risk of being filtered out.\n- mustFixKeywords: the most important hard skills or terms from the job that the CV lacks; "where" says exactly where in the CV to place each one (title, summary, skills, or a specific bullet).\n- rewrittenBullets: take the 3 weakest bullets from the CV; "improved" uses a strong action verb, scope and a measurable result. Mark any number you had to assume with [add real number].\n- experienceAlignment: how the candidate's seniority, years and domain compare with the role, and how to position gaps honestly.\n- summaryRewrite: a 45 to 65 word professional summary tailored to this job using only facts present in the CV.\n- topActions: a prioritized checklist of 5 actions, most impactful first.`;
 
-  const callModel = (model) => getClient().models.generateContent({
-    model,
-    contents: user,
-    config: { systemInstruction: system, responseMimeType: 'application/json', responseSchema: SCHEMA, maxOutputTokens: 8192 }
-  });
+  const callModel = (model, withThinking = true) => {
+    const th = withThinking ? thinkingFor(model) : null;
+    return getClient().models.generateContent({
+      model,
+      contents: user,
+      config: { systemInstruction: system, responseMimeType: 'application/json', responseSchema: SCHEMA, maxOutputTokens: 4096, ...(th ? { thinkingConfig: th } : {}) }
+    });
+  };
+  // If a model rejects the thinking setting (400), retry once without it.
+  const generate = async (model) => {
+    try { return await withTimeout(callModel(model, true)); }
+    catch (e) { if (e && e.status === 400 && thinkingFor(model)) return withTimeout(callModel(model, false)); throw e; }
+  };
   try {
     let response;
     try {
-      response = await withTimeout(callModel(activeModel || FALLBACK_MODELS[0]));
+      response = await generate(activeModel || FALLBACK_MODELS[0]);
       activeModel = activeModel || FALLBACK_MODELS[0];
     } catch (e) {
       if (!(e && e.status === 404)) throw e;
       // Model not found for this key: find the newest available flash model and retry.
       const candidates = (await discoverModels()).filter(m => m !== (activeModel || FALLBACK_MODELS[0]));
       for (const m of candidates) {
-        try { response = await withTimeout(callModel(m)); activeModel = m; break; }
+        try { response = await generate(m); activeModel = m; break; }
         catch (e2) { if (!(e2 && e2.status === 404)) throw e2; }
       }
       if (!response) throw e;
