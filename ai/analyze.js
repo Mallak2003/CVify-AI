@@ -9,7 +9,11 @@ const { GoogleGenAI, Type } = require('@google/genai');
 const router = express.Router();
 
 const LANGS = { en: 'English', ar: 'Arabic', es: 'Spanish', fr: 'French', de: 'German', ja: 'Japanese', zh: 'Simplified Chinese' };
-const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+// Model: set GEMINI_MODEL to force one. Otherwise we try the first fallback and, if Google answers
+// 404 (model retired / not available for this key), we auto-discover the newest stable "flash" model.
+const MODEL_ENV = process.env.GEMINI_MODEL || '';
+const FALLBACK_MODELS = ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-2.5-flash'];
+let activeModel = MODEL_ENV || null; // cached once a model works
 const DAILY_LIMIT = Number(process.env.AI_DAILY_LIMIT || 20); // requests per IP per day
 const ORIGINS = (process.env.ALLOWED_ORIGIN || 'https://cvify-ai.onrender.com').split(',').map(s => s.trim()).filter(Boolean);
 
@@ -43,6 +47,23 @@ function normalize(o) {
   };
 }
 
+async function discoverModels() {
+  const pager = await getClient().models.list({ config: { pageSize: 100 } });
+  const found = [];
+  for await (const m of pager) {
+    const mm = /^models\/gemini-(\d+(?:\.\d+)?)-flash$/.exec(m.name || '');
+    const acts = m.supportedActions || [];
+    if (mm && (!acts.length || acts.includes('generateContent'))) found.push({ name: m.name.replace('models/', ''), v: parseFloat(mm[1]) });
+  }
+  return found.sort((a, b) => b.v - a.v).map(f => f.name);
+}
+
+const withTimeout = async (p, ms = 60000) => {
+  let t;
+  try { return await Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error('timeout')), ms); })]); }
+  finally { clearTimeout(t); }
+};
+
 // Simple in-memory per-IP daily limiter (resets on restart/deploy).
 const hits = new Map();
 function overLimit(ip) {
@@ -58,7 +79,13 @@ setInterval(() => {
 }, 60 * 60 * 1000).unref();
 
 // Quick check for the owner: open /api/ai-status in the browser (no secrets are returned).
-router.get('/ai-status', (req, res) => res.json({ configured: !!process.env.GEMINI_API_KEY, model: MODEL }));
+router.get('/ai-status', async (req, res) => {
+  const out = { configured: !!process.env.GEMINI_API_KEY, model: activeModel || MODEL_ENV || FALLBACK_MODELS[0] };
+  if (out.configured && req.query.check === '1') {
+    try { out.available = await discoverModels(); } catch (e) { out.available_error = String((e && e.status) || 'failed'); }
+  }
+  res.json(out);
+});
 
 router.post('/analyze', express.json({ limit: '64kb' }), async (req, res) => {
   if (process.env.NODE_ENV !== 'development' && !ORIGINS.includes(req.get('origin') || '')) {
@@ -84,22 +111,26 @@ router.post('/analyze', express.json({ limit: '64kb' }), async (req, res) => {
 
   const user = `<job_description>\n${jd}\n</job_description>\n\n<cv>\n${cv}\n</cv>\n\nA rule-based keyword matcher scored this CV ${score}% against the job.\n\nFill the schema as follows:\n- verdict: 2 sentences on real fit and the biggest risk of being filtered out.\n- mustFixKeywords: the most important hard skills or terms from the job that the CV lacks; "where" says exactly where in the CV to place each one (title, summary, skills, or a specific bullet).\n- rewrittenBullets: take the 3 weakest bullets from the CV; "improved" uses a strong action verb, scope and a measurable result. Mark any number you had to assume with [add real number].\n- experienceAlignment: how the candidate's seniority, years and domain compare with the role, and how to position gaps honestly.\n- summaryRewrite: a 45 to 65 word professional summary tailored to this job using only facts present in the CV.\n- topActions: a prioritized checklist of 5 actions, most impactful first.`;
 
-  let timer;
+  const callModel = (model) => getClient().models.generateContent({
+    model,
+    contents: user,
+    config: { systemInstruction: system, responseMimeType: 'application/json', responseSchema: SCHEMA, maxOutputTokens: 8192 }
+  });
   try {
-    const call = getClient().models.generateContent({
-      model: MODEL,
-      contents: user,
-      config: {
-        systemInstruction: system,
-        responseMimeType: 'application/json',
-        responseSchema: SCHEMA,
-        temperature: 0.4,
-        maxOutputTokens: 4096,
-        thinkingConfig: { thinkingBudget: 1024 }
+    let response;
+    try {
+      response = await withTimeout(callModel(activeModel || FALLBACK_MODELS[0]));
+      activeModel = activeModel || FALLBACK_MODELS[0];
+    } catch (e) {
+      if (!(e && e.status === 404)) throw e;
+      // Model not found for this key: find the newest available flash model and retry.
+      const candidates = (await discoverModels()).filter(m => m !== (activeModel || FALLBACK_MODELS[0]));
+      for (const m of candidates) {
+        try { response = await withTimeout(callModel(m)); activeModel = m; break; }
+        catch (e2) { if (!(e2 && e2.status === 404)) throw e2; }
       }
-    });
-    const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), 60000); });
-    const response = await Promise.race([call, timeout]);
+      if (!response) throw e;
+    }
     let parsed;
     try { parsed = JSON.parse(response.text); } catch (e) { return res.status(502).json({ error: 'bad_ai_response' }); }
     const result = normalize(parsed || {});
@@ -113,8 +144,6 @@ router.post('/analyze', express.json({ limit: '64kb' }), async (req, res) => {
     console.error('Gemini request failed:', status, reason || (e && e.message));
     const tag = e && e.message === 'timeout' ? 'timeout' : [status || 'network', reason].filter(Boolean).join('_');
     return res.status(502).json({ error: 'ai_request_failed_' + tag });
-  } finally {
-    clearTimeout(timer);
   }
 });
 
